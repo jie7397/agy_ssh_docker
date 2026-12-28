@@ -1,0 +1,119 @@
+{
+  "name": "agy-remote-docker",
+  "displayName": "Remote Docker (Antigravity)",
+  "description": "Connect Antigravity IDE directly into remote Docker containers over SSH without container sshd or port mapping — seamlessly integrated into SSH (Antigravity).",
+  "version": "0.2.2",
+  "publisher": "local-agy",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jie7397/agy_ssh_docker.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "extensionKind": [
+    "ui"
+  ],
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:antigravitySSHHosts",
+    "onCommand:agyRemoteDocker.quickConnect",
+    "onCommand:agyRemoteDocker.connectFromSshExplorer",
+    "onCommand:agyRemoteDocker.manageFromSshExplorer"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "Remote Docker (Antigravity)",
+      "properties": {
+        "agyRemoteDocker.autoPreloadIdeServerIfOffline": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Automatically download Antigravity IDE Server on local machine and stream it into the container when the container has no outbound internet/wget access to Google download mirrors."
+        },
+        "agyRemoteDocker.showStatusBarButton": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Show the 'Docker Connect' quick button in the bottom-left status bar."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "agyRemoteDocker.quickConnect",
+        "title": "Connect to Remote Docker Container...",
+        "category": "Remote Docker",
+        "icon": {
+          "dark": "resources/icon-dark.svg",
+          "light": "resources/icon-light.svg"
+        }
+      },
+      {
+        "command": "agyRemoteDocker.connectFromSshExplorer",
+        "title": "Docker: Connect Container / Open Container Folder...",
+        "category": "Remote Docker",
+        "icon": "$(vm-connect)"
+      },
+      {
+        "command": "agyRemoteDocker.manageFromSshExplorer",
+        "title": "Docker: Manage or Remove Container...",
+        "category": "Remote Docker",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "agyRemoteDocker.showLog",
+        "title": "Show Remote Docker Log",
+        "category": "Remote Docker"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "agyRemoteDocker.quickConnect",
+          "when": "view == antigravitySSHHosts",
+          "group": "navigation@0"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "agyRemoteDocker.connectFromSshExplorer",
+          "when": "view == antigravitySSHHosts && viewItem == antigravity-remote-openssh.explorer.host",
+          "group": "2_docker@1"
+        },
+        {
+          "command": "agyRemoteDocker.manageFromSshExplorer",
+          "when": "view == antigravitySSHHosts && viewItem == antigravity-remote-openssh.explorer.host",
+          "group": "2_docker@2"
+        }
+      ],
+      "statusBar/remoteIndicator": [
+        {
+          "command": "agyRemoteDocker.quickConnect",
+          "when": "!remoteName && !virtualWorkspace",
+          "group": "remote_12_docker@1"
+        },
+        {
+          "command": "agyRemoteDocker.quickConnect",
+          "when": "remoteName =~ /^ssh-remote$/",
+          "group": "remote_12_docker@1"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "rm -rf out && tsc -p ./",
+    "package": "vsce package --no-dependencies --allow-missing-repository -o agy-remote-docker.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^25.6.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.7.1",
+    "typescript": "^5.9.3"
+  }
+}
