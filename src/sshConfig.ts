@@ -417,15 +417,16 @@ function formatManagedSshBlock(
   let proxyCommand: string;
   if (process.platform === 'win32') {
     const winArgs = serverArgs.map((a) => (a.includes(' ') ? `"${a}"` : a)).join(' ');
-    proxyCommand = `"${sshBin}" -T -o StrictHostKeyChecking=accept-new ${winArgs} "${remoteCmd}"`;
+    proxyCommand = `"${sshBin}" -T -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=6 ${winArgs} "${remoteCmd}"`;
   } else {
     const quotedSsh = posixQuote(sshBin);
     const quotedArgs = serverArgs.map(posixQuote).join(' ');
     const localBin = path.join(os.homedir(), '.local', 'bin');
+    const homeBin = path.join(os.homedir(), 'bin');
     const proxyPath = posixQuote(
-      `${localBin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`
+      `${localBin}:${homeBin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`
     );
-    proxyCommand = `/usr/bin/env PATH=${proxyPath} ${quotedSsh} -T -o StrictHostKeyChecking=accept-new ${quotedArgs} "${remoteCmd}"`;
+    proxyCommand = `/usr/bin/env PATH=${proxyPath} ${quotedSsh} -T -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=6 ${quotedArgs} "${remoteCmd}"`;
   }
 
   const keyFileFormatted =
@@ -460,6 +461,9 @@ function formatManagedSshBlock(
     `    StrictHostKeyChecking no`,
     `    UserKnownHostsFile ${nullKnownHosts}`,
     `    LogLevel ERROR`,
+    `    ServerAliveInterval 30`,
+    `    ServerAliveCountMax 6`,
+    `    TCPKeepAlive yes`,
     `    ProxyCommand ${proxyCommand}`,
     `# END ${entry.alias}`,
   ].join('\n');
@@ -637,19 +641,35 @@ export function removeContainerSshEntry(aliasOrHostname: string): boolean {
 export async function migrateLegacyManagedSshEntries(
   knownServers: RemoteServerConfig[]
 ): Promise<boolean> {
+  const managedPath = getManagedDockerSshConfigPath();
+  const rawContent = fs.existsSync(managedPath)
+    ? fs.readFileSync(managedPath, 'utf8')
+    : '';
   const entries = listManagedDockerSshEntries(knownServers);
-  const hasLegacy = entries.some((e) => e.alias.startsWith('agy-ctr-'));
-  if (!hasLegacy) {
+  if (entries.length === 0) {
     return false;
   }
+
+  let updated = false;
   for (const entry of entries) {
-    if (entry.alias.startsWith('agy-ctr-')) {
+    const beginMarker = `# BEGIN ${entry.alias}`;
+    const endMarker = `# END ${entry.alias}`;
+    const sIdx = rawContent.indexOf(beginMarker);
+    const eIdx = rawContent.indexOf(endMarker);
+    const blockText =
+      sIdx >= 0 && eIdx > sIdx ? rawContent.slice(sIdx, eIdx) : '';
+    const missingKeepAlive =
+      !blockText.includes('ServerAliveInterval') ||
+      !blockText.includes('-o ServerAliveInterval=');
+
+    if (entry.alias.startsWith('agy-ctr-') || missingKeepAlive) {
       await upsertContainerSshEntry(
         entry.server,
         entry.containerName,
         entry.containerUser
       );
+      updated = true;
     }
   }
-  return true;
+  return updated;
 }

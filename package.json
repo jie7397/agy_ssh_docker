@@ -2,7 +2,7 @@
   "name": "agy-remote-docker",
   "displayName": "Remote Docker (Antigravity)",
   "description": "Connect Antigravity IDE directly into remote Docker containers over SSH without container sshd or port mapping — seamlessly integrated into SSH (Antigravity).",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "publisher": "local-agy",
   "license": "MIT",
   "repository": {
