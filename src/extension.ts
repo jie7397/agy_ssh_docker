@@ -4,6 +4,7 @@ import {
   controlRemoteContainer,
   listRemoteContainers,
   preloadIdeServerOffline,
+  preloadIdeServerToHost,
   prepareRemoteContainer,
 } from './remoteBootstrap';
 import {
@@ -835,11 +836,54 @@ export function activate(context: vscode.ExtensionContext): void {
           : undefined;
 
         if (!entry && hostname && !isManagedDockerHostAlias(hostname)) {
-          // User clicked on a regular SSH server -> offer connecting to a container on it
+          // User right-clicked a regular SSH server -> offer fast local-cache host connect OR Docker container connect!
           const server = getTransientSshAliasServer(hostname);
-          const containerName = await pickContainerOnServer(server);
-          if (containerName) {
-            await connectToContainer({ server, containerName, forceNewWindow: true });
+          const hostAct = await vscode.window.showQuickPick<
+            vscode.QuickPickItem & { id: 'fastHost' | 'pickDocker' }
+          >(
+            [
+              {
+                id: 'pickDocker',
+                label: `$(vm-connect) 连接 ${hostname} 上的 Docker 容器...`,
+                description: '自动使用本机 REH 缓存极速预装 IDE Server',
+              },
+              {
+                id: 'fastHost',
+                label: `$(rocket) 使用本机缓存极速预装并连接宿主机 ${hostname}`,
+                description: '避免新机器直连 Google 慢速下载 IDE Server',
+              },
+            ],
+            {
+              title: `远程主机操作: ${hostname}`,
+              ignoreFocusOut: false,
+            }
+          );
+          if (!hostAct) {
+            return;
+          }
+          if (hostAct.id === 'pickDocker') {
+            const containerName = await pickContainerOnServer(server);
+            if (containerName) {
+              await connectToContainer({ server, containerName, forceNewWindow: true });
+            }
+          } else {
+            try {
+              await vscode.window.withProgress(
+                {
+                  location: vscode.ProgressLocation.Notification,
+                  title: `极速预装 IDE Server -> ${hostname}`,
+                },
+                (progress) => preloadIdeServerToHost(server, log, progress)
+              );
+              await vscode.commands.executeCommand('vscode.newWindow', {
+                remoteAuthority: encodeAntigravitySshAuthority(hostname),
+                reuseWindow: false,
+              });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              log.appendLine(`[HostPreload Error] ${msg}`);
+              vscode.window.showErrorMessage(`预装宿主机 IDE Server 失败: ${msg}`);
+            }
           }
           return;
         }

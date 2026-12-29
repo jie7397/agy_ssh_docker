@@ -2,7 +2,7 @@
   "name": "agy-remote-docker",
   "displayName": "Remote Docker (Antigravity)",
   "description": "Connect Antigravity IDE directly into remote Docker containers over SSH without container sshd or port mapping — seamlessly integrated into SSH (Antigravity).",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "publisher": "local-agy",
   "license": "MIT",
   "repository": {
@@ -30,11 +30,17 @@
     "configuration": {
       "title": "Remote Docker (Antigravity)",
       "properties": {
+        "agyRemoteDocker.autoPreloadIdeServer": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Always cache Antigravity IDE Server on local machine once and stream it directly to remote hosts/containers whenever missing, avoiding slow remote downloads from Google mirrors."
+        },
         "agyRemoteDocker.autoPreloadIdeServerIfOffline": {
           "type": "boolean",
           "default": true,
           "scope": "application",
-          "description": "Automatically download Antigravity IDE Server on local machine and stream it into the container when the container has no outbound internet/wget access to Google download mirrors."
+          "description": "Legacy alias for autoPreloadIdeServer."
         },
         "agyRemoteDocker.showStatusBarButton": {
           "type": "boolean",

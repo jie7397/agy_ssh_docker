@@ -18,7 +18,7 @@ import {
 import { ContainerInspectInfo, ContainerSummary, RemoteServerConfig } from './types';
 
 export const AGENT_VERSION = '0.1.0';
-export const CACHE_SCHEMA_VERSION = `${AGENT_VERSION}-v1`;
+export const CACHE_SCHEMA_VERSION = `${AGENT_VERSION}-v2`;
 
 /**
  * Self-healing host-side bootstrapper installed at `~/.antigravity-ctr/cache/enter-ctr.sh`.
@@ -60,6 +60,10 @@ STATE=$($DOCKER inspect -f '{{.State.Status}}' "$CTR" 2>/dev/null || echo "missi
 if [ "$STATE" = "missing" ]; then
   echo "ERR_CONTAINER_MISSING: container '$CTR' does not exist on host" >&2
   exit 4
+fi
+if [ "$STATE" = "exited" ] || [ "$STATE" = "created" ]; then
+  $DOCKER start "$CTR" >/dev/null 2>&1 || true
+  STATE=$($DOCKER inspect -f '{{.State.Status}}' "$CTR" 2>/dev/null || echo "$STATE")
 fi
 if [ "$STATE" != "running" ]; then
   echo "ERR_CONTAINER_NOT_RUNNING: container '$CTR' state is '$STATE'" >&2
@@ -164,10 +168,14 @@ for TARBALL in "$CACHE"/reh-*.tar.gz; do
     *) NORM_ARCH="" ;;
   esac
   if [ "$NORM_ARCH" = "$ARCH_TAG" ] && [ -n "$REL_TARGET_DIR" ]; then
-    if ! $DOCKER exec "$@" "$CTR" sh -c '[ -f "\${HOME:-/root}/$1" ]' sh "$REL_SERVER_BIN" >/dev/null 2>&1; then
+    if ! $DOCKER exec "$@" "$CTR" sh -c '[ -x "\${HOME:-/root}/$1" ]' sh "$REL_SERVER_BIN" >/dev/null 2>&1; then
       $DOCKER exec -i "$@" "$CTR" sh -c '
-        mkdir -p "\${HOME:-/root}/$1" &&
-        tar -xzf - -C "\${HOME:-/root}/$1"
+        TARGET="\${HOME:-/root}/$1"
+        TMP_TARGET="\${TARGET}.tmp.$$"
+        mkdir -p "$TMP_TARGET" &&
+        tar -xzf - -C "$TMP_TARGET" &&
+        rm -rf "$TARGET" &&
+        mv "$TMP_TARGET" "$TARGET"
       ' sh "$REL_TARGET_DIR" < "$TARBALL" >/dev/null 2>&1 || true
     fi
   fi
@@ -558,10 +566,14 @@ echo "HAS_WGET=$HAS_WGET"
   const info = JSON.parse(inspectRes.stdout.trim()) as ContainerInspectInfo;
   log.appendLine(`[Bootstrap] Container ready: ${JSON.stringify(info)}`);
 
-  // Optional smart offline check: if autoPreloadIdeServerIfOffline is enabled, check whether container already has IDE server or internet access to gvt1.com
-  const autoPreload = vscode.workspace
-    .getConfiguration('agyRemoteDocker')
-    .get<boolean>('autoPreloadIdeServerIfOffline', true);
+  // Default local-cache acceleration: always preload REH IDE Server from local Mac cache
+  // (`~/.antigravity-ctr/reh-cache/`) into host & container whenever missing, avoiding slow
+  // 30-40 KB/s IDC outbound downloads from edgedl.me.gvt1.com.
+  const cfg = vscode.workspace.getConfiguration('agyRemoteDocker');
+  const autoPreload = cfg.get<boolean>(
+    'autoPreloadIdeServer',
+    cfg.get<boolean>('autoPreloadIdeServerIfOffline', true)
+  );
   if (autoPreload) {
     await maybeAutoPreloadIdeServer(server, containerName, containerUser, info, log, progress);
   }
@@ -626,38 +638,39 @@ async function maybeAutoPreloadIdeServer(
     return;
   }
   const serverArch: 'x64' | 'arm' = info.arch === 'arm64' ? 'arm' : 'x64';
-  const primaryUrl = buildRehDownloadUrls(prod, serverArch)[0];
-  const relDir = `${prod.serverDataFolderName}/bin/${prod.ideVersion}-${prod.commit}`;
-  const relBin = `${relDir}/bin/${prod.serverApplicationName}`;
+  const relBin = `${prod.serverDataFolderName}/bin/${prod.ideVersion}-${prod.commit}/bin/${prod.serverApplicationName}`;
   const uFlag = containerUser ? `-u '${containerUser}'` : '';
 
   const checkScript = `
+export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
 DOCKER="docker"
 docker ps >/dev/null 2>&1 || DOCKER="sudo -n docker"
-if $DOCKER exec ${uFlag} '${containerName}' sh -c '[ -f "${info.home}/${relBin}" ]' >/dev/null 2>&1; then
+if $DOCKER exec ${uFlag} '${containerName}' sh -c '[ -x "${info.home}/${relBin}" ]' >/dev/null 2>&1; then
   echo "INSTALLED"
-  exit 0
-fi
-if $DOCKER exec ${uFlag} '${containerName}' sh -c '"${info.dataDir}/bin/wget" --spider --tries=1 --timeout=4 -q "${primaryUrl}"' >/dev/null 2>&1; then
-  echo "ONLINE"
 else
-  echo "OFFLINE"
+  echo "MISSING"
 fi
 `;
-  const checkRes = await runSshCommand(server, checkScript, undefined, 15000);
-  const out = checkRes.stdout.trim();
-  if (out.includes('INSTALLED') || out.includes('ONLINE')) {
+  const checkRes = await runSshCommand(server, checkScript, undefined, 20000);
+  if (checkRes.stdout.includes('INSTALLED')) {
     return;
   }
 
-  // Only preload automatically if network connection timed out / failed completely (wget network failure)
   log.appendLine(
-    `[OfflinePreload] Container ${containerName} appears unable to reach edgedl.me.gvt1.com directly (${out}); preloading REH server from local Mac...`
+    `[LocalCachePreload] IDE Server missing in ${containerName}@${server.label}; syncing via local Mac REH cache...`
   );
   try {
-    await preloadIdeServerOffline(server, containerName, containerUser, log, progress);
+    await preloadIdeServerOffline(
+      server,
+      containerName,
+      containerUser,
+      log,
+      progress,
+      serverArch,
+      info.home
+    );
   } catch (err) {
-    log.appendLine(`[OfflinePreload] Non-fatal preload warning: ${String(err)}`);
+    log.appendLine(`[LocalCachePreload] Non-fatal preload warning: ${String(err)}`);
   }
 }
 
@@ -727,12 +740,177 @@ function downloadFileWithRedirects(
   });
 }
 
+function downloadViaCurl(
+  url: string,
+  destPath: string,
+  onProgress?: (mbText: string) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tmpPath = `${destPath}.curl-${process.pid}`;
+    const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
+    const child = cp.spawn(
+      curlBin,
+      ['-fL', '--connect-timeout', '10', '--retry', '2', '-sS', '-o', tmpPath, url],
+      { env: getEnrichedEnv(), stdio: ['ignore', 'ignore', 'pipe'] }
+    );
+
+    let stderrText = '';
+    child.stderr.on('data', (d: Buffer) => {
+      stderrText += d.toString('utf8');
+    });
+
+    const pollTimer = setInterval(() => {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          const sz = fs.statSync(tmpPath).size;
+          if (sz > 0 && onProgress) {
+            onProgress(`${(sz / 1024 / 1024).toFixed(1)} MB`);
+          }
+        }
+      } catch {
+        // Ignore transient stat race
+      }
+    }, 500);
+
+    child.on('error', (err) => {
+      clearInterval(pollTimer);
+      fs.rmSync(tmpPath, { force: true });
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      clearInterval(pollTimer);
+      if (code === 0 && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 5 * 1024 * 1024) {
+        fs.renameSync(tmpPath, destPath);
+        resolve();
+      } else {
+        fs.rmSync(tmpPath, { force: true });
+        reject(new Error(stderrText.trim() || `curl exited with code ${code}`));
+      }
+    });
+  });
+}
+
+async function ensureLocalRehTarball(
+  prod: IdeProductInfo,
+  serverArch: 'x64' | 'arm',
+  log: vscode.OutputChannel,
+  progress?: vscode.Progress<{ message?: string }>
+): Promise<{ localTarPath: string; cacheFileName: string }> {
+  const urls = buildRehDownloadUrls(prod, serverArch);
+  const localCacheDir = path.join(getLocalCtrDir(), 'reh-cache');
+  fs.mkdirSync(localCacheDir, { recursive: true, mode: 0o700 });
+  const cacheFileName = `reh-${prod.ideVersion}-${prod.commit}-${serverArch}.tar.gz`;
+  const localTarPath = path.join(localCacheDir, cacheFileName);
+
+  if (fs.existsSync(localTarPath) && fs.statSync(localTarPath).size > 5 * 1024 * 1024) {
+    log.appendLine(`[LocalCachePreload] Reusing local cached REH tarball: ${localTarPath}`);
+    return { localTarPath, cacheFileName };
+  }
+
+  let downloaded = false;
+  let lastErr: unknown;
+  for (const url of urls) {
+    try {
+      log.appendLine(`[LocalCachePreload] Downloading ${url} -> ${localTarPath} via curl`);
+      progress?.report({ message: '首次缓存 IDE Server 到本机（仅需一次，后续新机器 0 秒复用）...' });
+      await downloadViaCurl(url, localTarPath, (mb) => {
+        progress?.report({ message: `首次下载 IDE Server 到本机缓存 (${mb})...` });
+      });
+      downloaded = true;
+      break;
+    } catch (curlErr) {
+      log.appendLine(`[LocalCachePreload] curl fallback on ${url}: ${String(curlErr)}`);
+      try {
+        await downloadFileWithRedirects(url, localTarPath, (pct) => {
+          progress?.report({ message: `首次下载 IDE Server 到本机缓存 (${pct}%)...` });
+        });
+        downloaded = true;
+        break;
+      } catch (httpErr) {
+        lastErr = httpErr;
+        log.appendLine(`[LocalCachePreload] Mirror failed: ${String(httpErr)}`);
+      }
+    }
+  }
+
+  if (!downloaded) {
+    throw new Error(`本机下载 IDE Server 失败: ${String(lastErr)}`);
+  }
+  return { localTarPath, cacheFileName };
+}
+
+export async function preloadIdeServerToHost(
+  server: RemoteServerConfig,
+  log: vscode.OutputChannel,
+  progress?: vscode.Progress<{ message?: string }>
+): Promise<void> {
+  const prod = readIdeProductInfo();
+  if (!prod) {
+    throw new Error('当前不是 Antigravity IDE 环境，无法读取 product.json 的 REH Server 版本信息');
+  }
+
+  const relDir = `${prod.serverDataFolderName}/bin/${prod.ideVersion}-${prod.commit}`;
+  const relBin = `${relDir}/bin/${prod.serverApplicationName}`;
+
+  progress?.report({ message: `检查宿主机 ${server.label} 的 IDE Server 状态...` });
+  const probeRes = await runSshCommand(
+    server,
+    `ARCH=$(uname -m | tr -d '\\r\\n'); [ -x ~/${relBin} ] && INST=yes || INST=no; echo "ARCH=$ARCH"; echo "INST=$INST"`,
+    undefined,
+    20000
+  );
+  if (probeRes.code !== 0) {
+    throw new Error(`无法连接宿主机 ${server.label}: ${probeRes.stderr.trim()}`);
+  }
+  if (probeRes.stdout.includes('INST=yes')) {
+    log.appendLine(`[LocalCachePreload] Host ${server.label} already has IDE Server installed.`);
+    return;
+  }
+
+  const archMatch = probeRes.stdout.match(/ARCH=(\S+)/);
+  const rawArch = archMatch?.[1] || 'x86_64';
+  const serverArch: 'x64' | 'arm' = rawArch === 'aarch64' || rawArch === 'arm64' ? 'arm' : 'x64';
+
+  const { localTarPath, cacheFileName } = await ensureLocalRehTarball(
+    prod,
+    serverArch,
+    log,
+    progress
+  );
+  const metaName = `reh-${prod.ideVersion}-${prod.commit}-${serverArch}.meta`;
+
+  progress?.report({ message: `正在从本机缓存极速推送并解压 IDE Server 到 ${server.label}...` });
+  const tarBuf = fs.readFileSync(localTarPath);
+  const installHostScript = `
+set -e
+mkdir -p ~/.antigravity-ctr/cache
+chmod 700 ~/.antigravity-ctr ~/.antigravity-ctr/cache
+if [ ! -s ~/.antigravity-ctr/cache/${cacheFileName} ]; then
+  cat > ~/.antigravity-ctr/cache/${cacheFileName}.tmp
+  mv ~/.antigravity-ctr/cache/${cacheFileName}.tmp ~/.antigravity-ctr/cache/${cacheFileName}
+fi
+printf '%s\\n%s\\n%s\\n' '${relDir}' '${relBin}' '${serverArch}' > ~/.antigravity-ctr/cache/${metaName}
+mkdir -p ~/${relDir}.tmp.$$
+tar -xzf ~/.antigravity-ctr/cache/${cacheFileName} -C ~/${relDir}.tmp.$$
+rm -rf ~/${relDir}
+mv ~/${relDir}.tmp.$$ ~/${relDir}
+`;
+  const upRes = await runSshCommand(server, installHostScript, tarBuf, 180000);
+  if (upRes.code !== 0) {
+    throw new Error(`推送 IDE Server 到宿主机失败: ${upRes.stderr.trim()}`);
+  }
+  log.appendLine(`[LocalCachePreload] Installed IDE Server on host ${server.label}:~/${relDir}`);
+}
+
 export async function preloadIdeServerOffline(
   server: RemoteServerConfig,
   containerName: string,
   containerUser: string | undefined,
   log: vscode.OutputChannel,
-  progress?: vscode.Progress<{ message?: string }>
+  progress?: vscode.Progress<{ message?: string }>,
+  knownServerArch?: 'x64' | 'arm',
+  knownContainerHome?: string
 ): Promise<void> {
   validateContainerName(containerName);
   validateContainerUser(containerUser);
@@ -742,53 +920,33 @@ export async function preloadIdeServerOffline(
     throw new Error('当前不是 Antigravity IDE 环境，无法读取 product.json 的 REH Server 版本信息');
   }
 
-  // Check container architecture
-  const archRes = await runSshCommand(
-    server,
-    `DOCKER="docker"; docker ps >/dev/null 2>&1 || DOCKER="sudo -n docker"; $DOCKER exec '${containerName}' uname -m`,
-    undefined,
-    15000
+  let serverArch = knownServerArch;
+  if (!serverArch) {
+    const archRes = await runSshCommand(
+      server,
+      `export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"; DOCKER="docker"; docker ps >/dev/null 2>&1 || DOCKER="sudo -n docker"; $DOCKER exec '${containerName}' uname -m`,
+      undefined,
+      20000
+    );
+    if (archRes.code !== 0) {
+      throw new Error(`无法检测容器架构: ${archRes.stderr.trim()}`);
+    }
+    const rawArch = archRes.stdout.trim();
+    serverArch = rawArch === 'aarch64' || rawArch === 'arm64' ? 'arm' : 'x64';
+  }
+
+  const { localTarPath, cacheFileName } = await ensureLocalRehTarball(
+    prod,
+    serverArch,
+    log,
+    progress
   );
-  if (archRes.code !== 0) {
-    throw new Error(`无法检测容器架构: ${archRes.stderr.trim()}`);
-  }
-  const rawArch = archRes.stdout.trim();
-  const serverArch: 'x64' | 'arm' = rawArch === 'aarch64' || rawArch === 'arm64' ? 'arm' : 'x64';
-  const urls = buildRehDownloadUrls(prod, serverArch);
-
-  const localCacheDir = path.join(getLocalCtrDir(), 'reh-cache');
-  fs.mkdirSync(localCacheDir, { recursive: true, mode: 0o700 });
-  const cacheFileName = `reh-${prod.ideVersion}-${prod.commit}-${serverArch}.tar.gz`;
-  const localTarPath = path.join(localCacheDir, cacheFileName);
-
-  if (!fs.existsSync(localTarPath) || fs.statSync(localTarPath).size < 1024 * 1024) {
-    let downloaded = false;
-    let lastErr: unknown;
-    for (const url of urls) {
-      try {
-        log.appendLine(`[OfflinePreload] Downloading ${url} -> ${localTarPath}`);
-        progress?.report({ message: `容器无直连外网，正在由本机代下载 IDE Server (0%)...` });
-        await downloadFileWithRedirects(url, localTarPath, (pct) => {
-          progress?.report({ message: `正在由本机代下载 IDE Server (${pct}%)...` });
-        });
-        downloaded = true;
-        break;
-      } catch (err) {
-        lastErr = err;
-        log.appendLine(`[OfflinePreload] Mirror failed: ${String(err)}`);
-      }
-    }
-    if (!downloaded) {
-      throw new Error(`本机下载 IDE Server 失败: ${String(lastErr)}`);
-    }
-  } else {
-    log.appendLine(`[OfflinePreload] Reusing local Mac cached REH tarball: ${localTarPath}`);
-  }
 
   const relDir = `${prod.serverDataFolderName}/bin/${prod.ideVersion}-${prod.commit}`;
   const relBin = `${relDir}/bin/${prod.serverApplicationName}`;
-  const metaContent = `${relDir}\n${relBin}\n${serverArch}\n`;
+  const metaName = `reh-${prod.ideVersion}-${prod.commit}-${serverArch}.meta`;
   const uFlag = containerUser ? `-u '${containerUser}'` : '';
+  const ctrHomeExpr = knownContainerHome ? knownContainerHome : '${HOME:-/root}';
 
   // Check if host already has this exact REH tarball cached!
   const hostHasTar = await runSshCommand(
@@ -799,32 +957,64 @@ export async function preloadIdeServerOffline(
   );
 
   if (!hostHasTar.stdout.includes('YES')) {
-    progress?.report({ message: `正在将 IDE Server 缓存至宿主机 ${server.label}（同名容器重建可秒装）...` });
+    progress?.report({
+      message: `正在从本机缓存极速同步 IDE Server 至 ${server.label} -> ${containerName}...`,
+    });
     const tarBuf = fs.readFileSync(localTarPath);
-    const upRes = await runSshCommand(
-      server,
-      `mkdir -p ~/.antigravity-ctr/cache && cat > ~/.antigravity-ctr/cache/${cacheFileName}.tmp && mv ~/.antigravity-ctr/cache/${cacheFileName}.tmp ~/.antigravity-ctr/cache/${cacheFileName} && printf '%s' '${metaContent.replace(/\n/g, '\\n')}' > ~/.antigravity-ctr/cache/reh-${prod.ideVersion}-${prod.commit}-${serverArch}.meta`,
-      tarBuf,
-      180000
-    );
-    if (upRes.code !== 0) {
-      throw new Error(`上传 IDE Server 到宿主机缓存失败: ${upRes.stderr.trim()}`);
-    }
-  }
-
-  progress?.report({ message: `正在将宿主机缓存的 IDE Server 解压进容器 ${containerName}...` });
-  const unpackScript = `
+    const singlePassUploadAndUnpack = `
+set -e
+export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+mkdir -p ~/.antigravity-ctr/cache
+chmod 700 ~/.antigravity-ctr ~/.antigravity-ctr/cache
+cat > ~/.antigravity-ctr/cache/${cacheFileName}.tmp
+mv ~/.antigravity-ctr/cache/${cacheFileName}.tmp ~/.antigravity-ctr/cache/${cacheFileName}
+printf '%s\\n%s\\n%s\\n' '${relDir}' '${relBin}' '${serverArch}' > ~/.antigravity-ctr/cache/${metaName}
+if [ ! -x ~/${relBin} ]; then
+  mkdir -p ~/${relDir}.tmp.$$
+  tar -xzf ~/.antigravity-ctr/cache/${cacheFileName} -C ~/${relDir}.tmp.$$ && rm -rf ~/${relDir} && mv ~/${relDir}.tmp.$$ ~/${relDir} || rm -rf ~/${relDir}.tmp.$$
+fi
 DOCKER="docker"
 docker ps >/dev/null 2>&1 || DOCKER="sudo -n docker"
 $DOCKER exec -i ${uFlag} '${containerName}' sh -c '
-  TARGET="\${HOME:-/root}/${relDir}"
-  mkdir -p "$TARGET"
-  tar -xzf - -C "$TARGET"
+  set -e
+  TARGET="${ctrHomeExpr}/${relDir}"
+  TMP_TARGET="\${TARGET}.tmp.$$"
+  mkdir -p "$TMP_TARGET"
+  tar -xzf - -C "$TMP_TARGET"
+  rm -rf "$TARGET"
+  mv "$TMP_TARGET" "$TARGET"
 ' < ~/.antigravity-ctr/cache/${cacheFileName}
 `;
-  const unpackRes = await runSshCommand(server, unpackScript, undefined, 90000);
-  if (unpackRes.code !== 0) {
-    throw new Error(`解压 IDE Server 到容器失败: ${unpackRes.stderr.trim()}`);
+    const upRes = await runSshCommand(server, singlePassUploadAndUnpack, tarBuf, 180000);
+    if (upRes.code !== 0) {
+      throw new Error(`同步 IDE Server 到宿主机与容器失败: ${upRes.stderr.trim()}`);
+    }
+  } else {
+    progress?.report({
+      message: `宿主机已命中缓存，正在秒级解压 IDE Server 进容器 ${containerName}...`,
+    });
+    const unpackScript = `
+set -e
+export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+DOCKER="docker"
+docker ps >/dev/null 2>&1 || DOCKER="sudo -n docker"
+$DOCKER exec -i ${uFlag} '${containerName}' sh -c '
+  set -e
+  TARGET="${ctrHomeExpr}/${relDir}"
+  TMP_TARGET="\${TARGET}.tmp.$$"
+  mkdir -p "$TMP_TARGET"
+  tar -xzf - -C "$TMP_TARGET"
+  rm -rf "$TARGET"
+  mv "$TMP_TARGET" "$TARGET"
+' < ~/.antigravity-ctr/cache/${cacheFileName}
+`;
+    const unpackRes = await runSshCommand(server, unpackScript, undefined, 90000);
+    if (unpackRes.code !== 0) {
+      throw new Error(`解压 IDE Server 到容器失败: ${unpackRes.stderr.trim()}`);
+    }
   }
-  log.appendLine(`[OfflinePreload] Successfully unpacked IDE Server into ${containerName}:~/${relDir}`);
+
+  log.appendLine(
+    `[LocalCachePreload] Successfully unpacked IDE Server into ${containerName}:${ctrHomeExpr}/${relDir}`
+  );
 }
